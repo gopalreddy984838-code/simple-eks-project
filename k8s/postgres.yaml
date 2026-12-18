@@ -1,6 +1,9 @@
+
 apiVersion: v1
 kind: Secret
-metadata: {name: postgres-secret, namespace: learning-app}
+metadata:
+  name: postgres-secret
+  namespace: learning-app
 type: Opaque
 stringData:
   POSTGRES_DB: learning_db
@@ -9,40 +12,71 @@ stringData:
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: postgres, namespace: learning-app}
+metadata:
+  name: postgres
+  namespace: learning-app
 spec:
-  selector: {app: postgres}
-  ports: [{port: 5432, targetPort: 5432}]
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
 ---
 apiVersion: apps/v1
 kind: StatefulSet
-metadata: {name: postgres, namespace: learning-app}
+metadata:
+  name: postgres
+  namespace: learning-app
 spec:
   serviceName: postgres
   replicas: 1
   selector:
-    matchLabels: {app: postgres}
+    matchLabels:
+      app: postgres
   template:
     metadata:
-      labels: {app: postgres}
+      labels:
+        app: postgres
     spec:
       containers:
-      - name: postgres
-        image: postgres:16-alpine
-        ports: [{containerPort: 5432}]
-        envFrom: [{secretRef: {name: postgres-secret}}]
-        volumeMounts: [{name: postgres-data, mountPath: /var/lib/postgresql/data}]
-        readinessProbe:
-          exec: {command: ["sh", "-c", "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB"]}
-          initialDelaySeconds: 10
-          periodSeconds: 5
-        resources:
-          requests: {cpu: 100m, memory: 256Mi}
-          limits: {cpu: 500m, memory: 512Mi}
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - containerPort: 5432
+              name: postgres
+          envFrom:
+            - secretRef:
+                name: postgres-secret
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: postgres-data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
   volumeClaimTemplates:
-  - metadata: {name: postgres-data}
-    spec:
-      accessModes: ["ReadWriteOnce"]
-      storageClassName: gp3
-      resources:
-        requests: {storage: 5Gi}
+    - metadata:
+        name: postgres-data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: gp3
+        resources:
+          requests:
+            storage: 5Gi
