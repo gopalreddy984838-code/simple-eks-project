@@ -21,17 +21,25 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # --------------------------------------------------
       # 1. Checkout source code
-      # --------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # --------------------------------------------------
-      # 2. Generate and verify GitHub OIDC token
-      # --------------------------------------------------
+      # 2. Validate GitHub variables
+      - name: Validate deployment variables
+        run: |
+          set -euo pipefail
+
+          test -n "$AWS_REGION" || { echo "AWS_REGION is missing"; exit 1; }
+          test -n "$EKS_CLUSTER_NAME" || { echo "EKS_CLUSTER_NAME is missing"; exit 1; }
+          test -n "$ECR_FRONTEND" || { echo "ECR_FRONTEND is missing"; exit 1; }
+          test -n "$ECR_BACKEND" || { echo "ECR_BACKEND is missing"; exit 1; }
+
+          echo "AWS_REGION: $AWS_REGION"
+          echo "EKS_CLUSTER_NAME: $EKS_CLUSTER_NAME"
+
+      # 3. Generate and verify GitHub OIDC token
       - name: Generate GitHub OIDC token
-        id: oidc
         uses: actions/github-script@v7
         with:
           script: |
@@ -43,6 +51,7 @@ jobs:
             }
 
             const parts = token.split('.');
+
             if (parts.length !== 3) {
               core.setFailed('Invalid OIDC JWT format');
               return;
@@ -69,9 +78,7 @@ jobs:
               core.setFailed('Invalid OIDC subject');
             }
 
-      # --------------------------------------------------
-      # 3. AWS authentication using GitHub OIDC
-      # --------------------------------------------------
+      # 4. AWS authentication using GitHub OIDC
       - name: AWS login using GitHub OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -79,81 +86,133 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
           role-session-name: GitHubActionsOIDC
 
-      # --------------------------------------------------
-      # 4. Verify AWS authentication
-      # --------------------------------------------------
+      # 5. Verify AWS authentication
       - name: Verify AWS identity
         run: |
-          echo "Checking AWS authentication..."
+          set -euo pipefail
           aws sts get-caller-identity
 
-      # --------------------------------------------------
-      # 5. Login to Amazon ECR
-      # --------------------------------------------------
+      # 6. Login to Amazon ECR
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
-      # --------------------------------------------------
-      # 6. Build and push Docker images
-      # --------------------------------------------------
+      # 7. Build and push Docker images
       - name: Build and push images
         run: |
-          set -e
+          set -euo pipefail
 
-          docker build -t "$ECR_BACKEND:$GITHUB_SHA" ./backend
-          docker push "$ECR_BACKEND:$GITHUB_SHA"
+          docker build -t "${ECR_BACKEND}:${GITHUB_SHA}" ./backend
+          docker push "${ECR_BACKEND}:${GITHUB_SHA}"
 
-          docker build -t "$ECR_FRONTEND:$GITHUB_SHA" ./frontend
-          docker push "$ECR_FRONTEND:$GITHUB_SHA"
+          docker build -t "${ECR_FRONTEND}:${GITHUB_SHA}" ./frontend
+          docker push "${ECR_FRONTEND}:${GITHUB_SHA}"
 
-      # --------------------------------------------------
-      # 7. Configure kubectl
-      # --------------------------------------------------
+      # 8. Configure kubectl
       - name: Configure kubectl
         run: |
+          set -euo pipefail
+
           aws eks update-kubeconfig \
             --region "$AWS_REGION" \
             --name "$EKS_CLUSTER_NAME"
 
           kubectl version --client
+          kubectl get nodes
 
-      # --------------------------------------------------
-      # 8. Deploy PostgreSQL
-      # --------------------------------------------------
+      # 9. Deploy namespace and gp3 StorageClass
+      - name: Deploy namespace and storage
+        run: |
+          set -euo pipefail
+
+          echo "Creating namespace..."
+          kubectl apply -f k8s/namespace.yaml
+
+          echo "Creating gp3 StorageClass..."
+          kubectl apply -f k8s/storageclass.yaml
+
+          echo "Verifying gp3 StorageClass..."
+          kubectl get storageclass gp3
+
+      # 10. Deploy PostgreSQL
       - name: Deploy PostgreSQL
         run: |
-          kubectl apply -f k8s/namespace.yaml
+          set -euo pipefail
+
+          echo "Deploying PostgreSQL..."
           kubectl apply -f k8s/postgres.yaml
 
-          kubectl rollout status statefulset/postgres \
-            -n learning-app \
-            --timeout=300s
+          echo "Waiting for PostgreSQL..."
 
-      # --------------------------------------------------
-      # 9. Deploy backend and frontend
-      # --------------------------------------------------
+          if ! kubectl rollout status statefulset/postgres \
+            -n learning-app \
+            --timeout=300s; then
+
+            echo "PostgreSQL deployment failed."
+
+            echo "===== POD STATUS ====="
+            kubectl get pods -n learning-app -o wide || true
+
+            echo "===== PVC STATUS ====="
+            kubectl get pvc -n learning-app || true
+
+            echo "===== POD DESCRIPTION ====="
+            kubectl describe pod postgres-0 -n learning-app || true
+
+            echo "===== POSTGRES LOGS ====="
+            kubectl logs postgres-0 -n learning-app || true
+
+            echo "===== PREVIOUS LOGS ====="
+            kubectl logs postgres-0 -n learning-app --previous || true
+
+            echo "===== STORAGECLASS ====="
+            kubectl get storageclass || true
+
+            echo "===== EVENTS ====="
+            kubectl get events -n learning-app \
+              --sort-by=.metadata.creationTimestamp || true
+
+            exit 1
+          fi
+
+          echo "PostgreSQL is ready!"
+
+      # 11. Deploy backend and frontend
       - name: Deploy application
         run: |
-          set -e
+          set -euo pipefail
 
           sed \
-            -e "s|BACKEND_IMAGE|$ECR_BACKEND:$GITHUB_SHA|g" \
-            -e "s|FRONTEND_IMAGE|$ECR_FRONTEND:$GITHUB_SHA|g" \
+            -e "s|BACKEND_IMAGE|${ECR_BACKEND}:${GITHUB_SHA}|g" \
+            -e "s|FRONTEND_IMAGE|${ECR_FRONTEND}:${GITHUB_SHA}|g" \
             k8s/app.yaml > /tmp/app.yaml
 
           kubectl apply -f /tmp/app.yaml
 
-      # --------------------------------------------------
-      # 10. Verify deployments
-      # --------------------------------------------------
+      # 12. Verify deployments
       - name: Verify deployments
         run: |
+          set -euo pipefail
+
+          echo "Waiting for backend..."
           kubectl rollout status deployment/backend \
             -n learning-app \
             --timeout=300s
 
+          echo "Waiting for frontend..."
           kubectl rollout status deployment/frontend \
             -n learning-app \
             --timeout=300s
 
-          kubectl get pods,svc -n learning-app
+          echo "===== FINAL POD STATUS ====="
+          kubectl get pods -n learning-app -o wide
+
+          echo "===== SERVICES ====="
+          kubectl get svc -n learning-app
+
+      # 13. Deployment summary
+      - name: Deployment summary
+        if: success()
+        run: |
+          echo "Deployment completed successfully!"
+          echo "Cluster: $EKS_CLUSTER_NAME"
+          echo "Region: $AWS_REGION"
