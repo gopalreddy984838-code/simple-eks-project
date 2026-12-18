@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Checkout source code
+      # 1. Checkout
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -34,9 +34,10 @@ jobs:
           test -n "$EKS_CLUSTER_NAME" || { echo "EKS_CLUSTER_NAME is missing"; exit 1; }
           test -n "$ECR_FRONTEND" || { echo "ECR_FRONTEND is missing"; exit 1; }
           test -n "$ECR_BACKEND" || { echo "ECR_BACKEND is missing"; exit 1; }
+          test -n "${{ vars.AWS_ROLE_ARN }}" || { echo "AWS_ROLE_ARN is missing"; exit 1; }
 
-          echo "AWS_REGION: $AWS_REGION"
-          echo "EKS_CLUSTER_NAME: $EKS_CLUSTER_NAME"
+          echo "Region: $AWS_REGION"
+          echo "Cluster: $EKS_CLUSTER_NAME"
 
       # 3. Generate and verify GitHub OIDC token
       - name: Generate GitHub OIDC token
@@ -44,24 +45,15 @@ jobs:
         with:
           script: |
             const token = await core.getIDToken('sts.amazonaws.com');
-
             if (!token) {
-              core.setFailed('GitHub OIDC token generation failed');
-              return;
-            }
-
-            const parts = token.split('.');
-
-            if (parts.length !== 3) {
-              core.setFailed('Invalid OIDC JWT format');
+              core.setFailed('OIDC token generation failed');
               return;
             }
 
             const payload = JSON.parse(
-              Buffer.from(parts[1], 'base64url').toString()
+              Buffer.from(token.split('.')[1], 'base64url').toString()
             );
 
-            console.log('OIDC token generated successfully');
             console.log('Issuer:', payload.iss);
             console.log('Audience:', payload.aud);
             console.log('Subject:', payload.sub);
@@ -78,7 +70,7 @@ jobs:
               core.setFailed('Invalid OIDC subject');
             }
 
-      # 4. AWS authentication using GitHub OIDC
+      # 4. AWS authentication
       - name: AWS login using GitHub OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -86,17 +78,23 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
           role-session-name: GitHubActionsOIDC
 
-      # 5. Verify AWS authentication
+      # 5. Verify AWS identity
       - name: Verify AWS identity
         run: |
           set -euo pipefail
           aws sts get-caller-identity
 
-      # 6. Login to Amazon ECR
+      # 6. Install Helm
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+
+      # 7. Login to ECR
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
-      # 7. Build and push Docker images
+      # 8. Build and push Docker images
       - name: Build and push images
         run: |
           set -euo pipefail
@@ -107,7 +105,7 @@ jobs:
           docker build -t "${ECR_FRONTEND}:${GITHUB_SHA}" ./frontend
           docker push "${ECR_FRONTEND}:${GITHUB_SHA}"
 
-      # 8. Configure kubectl
+      # 9. Configure kubectl
       - name: Configure kubectl
         run: |
           set -euo pipefail
@@ -119,29 +117,88 @@ jobs:
           kubectl version --client
           kubectl get nodes
 
-      # 9. Deploy namespace and gp3 StorageClass
+      # 10. Get EKS VPC ID
+      - name: Get EKS VPC ID
+        run: |
+          set -euo pipefail
+
+          VPC_ID=$(aws eks describe-cluster \
+            --name "$EKS_CLUSTER_NAME" \
+            --region "$AWS_REGION" \
+            --query "cluster.resourcesVpcConfig.vpcId" \
+            --output text)
+
+          if [ -z "$VPC_ID" ] || [ "$VPC_ID" = "None" ]; then
+            echo "Could not retrieve EKS VPC ID"
+            exit 1
+          fi
+
+          echo "VPC_ID=$VPC_ID" >> "$GITHUB_ENV"
+          echo "EKS VPC: $VPC_ID"
+
+      # 11. Verify controller IAM service account
+      - name: Verify Load Balancer Controller IAM service account
+        run: |
+          set -euo pipefail
+
+          kubectl get serviceaccount aws-load-balancer-controller \
+            -n kube-system
+
+          ROLE_ARN=$(kubectl get serviceaccount \
+            aws-load-balancer-controller \
+            -n kube-system \
+            -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}')
+
+          if [ -z "$ROLE_ARN" ]; then
+            echo "ERROR: Controller service account has no IRSA role annotation."
+            echo "Provision the controller IAM role and service account first."
+            exit 1
+          fi
+
+          echo "Controller IAM role: $ROLE_ARN"
+
+      # 12. Install or upgrade AWS Load Balancer Controller
+      - name: Install AWS Load Balancer Controller
+        run: |
+          set -euo pipefail
+
+          helm repo add eks https://aws.github.io/eks-charts
+          helm repo update
+
+          helm upgrade --install aws-load-balancer-controller \
+            eks/aws-load-balancer-controller \
+            --namespace kube-system \
+            --set clusterName="$EKS_CLUSTER_NAME" \
+            --set serviceAccount.create=false \
+            --set serviceAccount.name=aws-load-balancer-controller \
+            --set region="$AWS_REGION" \
+            --set vpcId="$VPC_ID" \
+            --wait \
+            --timeout 5m
+
+          kubectl rollout status deployment/aws-load-balancer-controller \
+            -n kube-system \
+            --timeout=300s
+
+          kubectl get pods -n kube-system \
+            -l app.kubernetes.io/name=aws-load-balancer-controller
+
+      # 13. Deploy namespace and gp3 StorageClass
       - name: Deploy namespace and storage
         run: |
           set -euo pipefail
 
-          echo "Creating namespace..."
           kubectl apply -f k8s/namespace.yaml
-
-          echo "Creating gp3 StorageClass..."
           kubectl apply -f k8s/storageclass.yaml
 
-          echo "Verifying gp3 StorageClass..."
           kubectl get storageclass gp3
 
-      # 10. Deploy PostgreSQL
+      # 14. Deploy PostgreSQL
       - name: Deploy PostgreSQL
         run: |
           set -euo pipefail
 
-          echo "Deploying PostgreSQL..."
           kubectl apply -f k8s/postgres.yaml
-
-          echo "Waiting for PostgreSQL..."
 
           if ! kubectl rollout status statefulset/postgres \
             -n learning-app \
@@ -149,25 +206,11 @@ jobs:
 
             echo "PostgreSQL deployment failed."
 
-            echo "===== POD STATUS ====="
             kubectl get pods -n learning-app -o wide || true
-
-            echo "===== PVC STATUS ====="
             kubectl get pvc -n learning-app || true
-
-            echo "===== POD DESCRIPTION ====="
             kubectl describe pod postgres-0 -n learning-app || true
-
-            echo "===== POSTGRES LOGS ====="
             kubectl logs postgres-0 -n learning-app || true
-
-            echo "===== PREVIOUS LOGS ====="
             kubectl logs postgres-0 -n learning-app --previous || true
-
-            echo "===== STORAGECLASS ====="
-            kubectl get storageclass || true
-
-            echo "===== EVENTS ====="
             kubectl get events -n learning-app \
               --sort-by=.metadata.creationTimestamp || true
 
@@ -176,7 +219,7 @@ jobs:
 
           echo "PostgreSQL is ready!"
 
-      # 11. Deploy backend and frontend
+      # 15. Deploy backend and frontend
       - name: Deploy application
         run: |
           set -euo pipefail
@@ -188,31 +231,62 @@ jobs:
 
           kubectl apply -f /tmp/app.yaml
 
-      # 12. Verify deployments
+      # 16. Verify application deployments
       - name: Verify deployments
         run: |
           set -euo pipefail
 
-          echo "Waiting for backend..."
           kubectl rollout status deployment/backend \
             -n learning-app \
             --timeout=300s
 
-          echo "Waiting for frontend..."
           kubectl rollout status deployment/frontend \
             -n learning-app \
             --timeout=300s
 
-          echo "===== FINAL POD STATUS ====="
           kubectl get pods -n learning-app -o wide
-
-          echo "===== SERVICES ====="
           kubectl get svc -n learning-app
 
-      # 13. Deployment summary
+      # 17. Wait for frontend Load Balancer
+      - name: Wait for frontend Load Balancer
+        run: |
+          set -euo pipefail
+
+          echo "Waiting for AWS to provision the frontend NLB..."
+
+          for i in $(seq 1 36); do
+            HOSTNAME=$(kubectl get svc frontend \
+              -n learning-app \
+              -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+
+            if [ -n "$HOSTNAME" ]; then
+              echo "Frontend Load Balancer is ready!"
+              echo "Frontend URL: http://$HOSTNAME"
+
+              echo "FRONTEND_URL=http://$HOSTNAME" >> "$GITHUB_ENV"
+              exit 0
+            fi
+
+            echo "Attempt $i/36: Load Balancer still pending..."
+            sleep 10
+          done
+
+          echo "Load Balancer was not provisioned within 6 minutes."
+
+          kubectl describe svc frontend -n learning-app || true
+
+          kubectl logs deployment/aws-load-balancer-controller \
+            -n kube-system \
+            --tail=100 || true
+
+          exit 1
+
+      # 18. Deployment summary
       - name: Deployment summary
         if: success()
         run: |
           echo "Deployment completed successfully!"
           echo "Cluster: $EKS_CLUSTER_NAME"
           echo "Region: $AWS_REGION"
+          echo "Frontend: $FRONTEND_URL"
+          echo "Backend service: backend.learning-app.svc.cluster.local:8000"
