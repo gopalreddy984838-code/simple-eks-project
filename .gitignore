@@ -1,0 +1,1 @@
+.terraform/\n*.tfstate*\nterraform.tfvars\n.terraform.lock.hcl\n.venv/\n__pycache__/\nnode_modules/\ndist/\n.env\n

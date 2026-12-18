@@ -1,0 +1,77 @@
+apiVersion: v1
+kind: Secret
+metadata: {name: backend-secret, namespace: learning-app}
+type: Opaque
+stringData:
+  DATABASE_URL: postgresql://learning_user:change-this-learning-password@postgres:5432/learning_db
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: backend, namespace: learning-app}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: backend}
+  template:
+    metadata:
+      labels: {app: backend}
+    spec:
+      containers:
+      - name: backend
+        image: BACKEND_IMAGE
+        ports: [{containerPort: 8000}]
+        env:
+        - name: DATABASE_URL
+          valueFrom: {secretKeyRef: {name: backend-secret, key: DATABASE_URL}}
+        readinessProbe:
+          httpGet: {path: /api/health, port: 8000}
+          initialDelaySeconds: 15
+          periodSeconds: 10
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {cpu: 500m, memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: backend, namespace: learning-app}
+spec:
+  type: ClusterIP
+  selector: {app: backend}
+  ports: [{port: 8000, targetPort: 8000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: frontend, namespace: learning-app}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: frontend}
+  template:
+    metadata:
+      labels: {app: frontend}
+    spec:
+      containers:
+      - name: frontend
+        image: FRONTEND_IMAGE
+        ports: [{containerPort: 80}]
+        readinessProbe:
+          httpGet: {path: /, port: 80}
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: 300m, memory: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: learning-app
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: "external"
+    service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: "ip"
+    service.beta.kubernetes.io/aws-load-balancer-scheme: "internet-facing"
+spec:
+  type: LoadBalancer
+  selector: {app: frontend}
+  ports: [{port: 80, targetPort: 80}]

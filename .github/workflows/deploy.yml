@@ -1,0 +1,42 @@
+name: Build and deploy
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+  ECR_FRONTEND: ${{ vars.ECR_FRONTEND }}
+  ECR_BACKEND: ${{ vars.ECR_BACKEND }}
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: AWS login using GitHub OIDC
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+        aws-region: ${{ vars.AWS_REGION }}
+    - uses: aws-actions/amazon-ecr-login@v2
+    - name: Build and push images
+      run: |
+        docker build -t "$ECR_BACKEND:$GITHUB_SHA" ./backend
+        docker push "$ECR_BACKEND:$GITHUB_SHA"
+        docker build -t "$ECR_FRONTEND:$GITHUB_SHA" ./frontend
+        docker push "$ECR_FRONTEND:$GITHUB_SHA"
+    - name: Configure kubectl
+      run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER_NAME"
+    - name: Deploy manifests
+      run: |
+        kubectl apply -f k8s/namespace.yaml
+        kubectl apply -f k8s/postgres.yaml
+        kubectl rollout status statefulset/postgres -n learning-app --timeout=300s
+        sed -e "s|BACKEND_IMAGE|$ECR_BACKEND:$GITHUB_SHA|g" -e "s|FRONTEND_IMAGE|$ECR_FRONTEND:$GITHUB_SHA|g" k8s/app.yaml > /tmp/app.yaml
+        kubectl apply -f /tmp/app.yaml
+        kubectl rollout status deployment/backend -n learning-app --timeout=300s
+        kubectl rollout status deployment/frontend -n learning-app --timeout=300s
+        kubectl get pods,svc -n learning-app

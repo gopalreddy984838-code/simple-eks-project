@@ -1,0 +1,6 @@
+aws_region = "ap-south-1"
+cluster_name = "react-fastapi-learning"
+aws_account_id = "YOUR_12_DIGIT_ACCOUNT_ID"
+github_owner = "YOUR_GITHUB_USERNAME_OR_ORG"
+github_repository = "YOUR_REPOSITORY_NAME"
+node_instance_type = "m7i-flex.large"
